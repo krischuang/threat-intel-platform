@@ -1,0 +1,41 @@
+services:
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-inMemory"]
+    ports:
+      - "8002:8000"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    command: start-dev --import-realm
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  app:
+    build: .
+    environment:
+      - PORT=8000
+      - AWS_ENDPOINT_URL=http://dynamodb-local:8000
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - EVENTS_TABLE=security_events
+      - INCIDENTS_TABLE=incidents
+      - OIDC_ISSUER=http://localhost:8081/realms/threat-intel
+      - OIDC_JWKS_URL=http://keycloak:8080/realms/threat-intel/protocol/openid-connect/certs
+      - OIDC_AUDIENCE=threat-intel-api
+    ports:
+      - "8000:8000"
+    depends_on:
+      keycloak:
+        condition: service_healthy

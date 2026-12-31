@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - run: terraform -chdir=terraform fmt -check -diff
+      - run: terraform -chdir=terraform init -backend=false
+      - run: terraform -chdir=terraform validate
+
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan dependencies, Terraform, and Dockerfile config
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks (secret scanning)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Semgrep (static analysis)
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: auto
+
+  integration:
+    runs-on: ubuntu-latest
+    needs: [unit, terraform]
+    services:
+      keycloak:
+        image: quay.io/keycloak/keycloak:25.0
+        env:
+          KEYCLOAK_ADMIN: admin
+          KEYCLOAK_ADMIN_PASSWORD: admin
+          KC_HEALTH_ENABLED: "true"
+        ports:
+          - 8081:8080
+        options: >-
+          --health-cmd "exec 3<>/dev/tcp/localhost/8080"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
+      dynamodb-local:
+        image: amazon/dynamodb-local:latest
+        ports:
+          - 8002:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+
+      - name: Import the threat-intel realm
+        run: |
+          curl -sf -X POST http://localhost:8081/realms/master/protocol/openid-connect/token \
+            -d "grant_type=password" -d "client_id=admin-cli" -d "username=admin" -d "password=admin" \
+            | node -e "const{access_token}=JSON.parse(require('fs').readFileSync(0));console.log(access_token)" > /tmp/token
+          curl -sf -X POST http://localhost:8081/admin/realms \
+            -H "Authorization: Bearer $(cat /tmp/token)" -H "Content-Type: application/json" \
+            -d @keycloak/realm-export.json
+
+      - name: Create DynamoDB tables
+        run: AWS_ENDPOINT_URL=http://localhost:8002 node scripts/create-tables.mjs
+
+      - name: Build and start the app
+        env:
+          AWS_ENDPOINT_URL: http://localhost:8002
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          OIDC_ISSUER: http://localhost:8081/realms/threat-intel
+          OIDC_JWKS_URL: http://localhost:8081/realms/threat-intel/protocol/openid-connect/certs
+          OIDC_AUDIENCE: threat-intel-api
+        run: |
+          npm run build
+          node dist/server.js > app.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:8000/healthz >/dev/null && break; sleep 1; done
+
+      - run: npm run test:integration
+
+      - name: Show app logs on failure
+        if: failure()
+        run: cat app.log || true

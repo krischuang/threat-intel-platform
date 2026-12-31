@@ -1,0 +1,39 @@
+enum EventType {
+  FAILED_LOGIN
+  WAF_BLOCK
+  IDS_ALERT
+}
+
+type SecurityEvent {
+  id: ID!
+  type: EventType!
+  sourceIp: String!
+  target: String!
+  occurredAt: String!
+}
+
+type Incident {
+  id: ID!
+  eventId: String!
+  sourceIp: String!
+  triggeredRules: [String!]!
+  severity: String!
+  status: String!
+  createdAt: String!
+}
+
+type ReportEventResult {
+  event: SecurityEvent!
+  incident: Incident
+}
+
+type Query {
+  event(id: ID!): SecurityEvent
+  incident(id: ID!): Incident
+  incidents(limit: Int): [Incident!]!
+}
+
+type Mutation {
+  reportEvent(type: EventType!, sourceIp: String!, target: String!): ReportEventResult!
+  acknowledgeIncident(id: ID!): Incident
+}
